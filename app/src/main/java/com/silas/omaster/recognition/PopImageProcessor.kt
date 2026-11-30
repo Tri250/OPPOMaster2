@@ -61,6 +61,12 @@ object PopImageProcessor {
      *        【v1.5.6 P1 修复】相机路径传感器 AE 已写入 EV 时须传 false，
      *        避免"传感器 + 拍后矩阵"双重施加使净曝光翻倍；相册/系统相机路径
      *        无传感器写入，保持 true
+     * @param actualIso 传感器实际写入的 ISO（设备钳制后的真实值）。
+     *        【POP 修复】降噪分档此前取预设标称 ISO——设备按曝光量守恒钳制后
+     *        实际写入值可能完全不同（预设 ISO 800 被钳到 3200 时按 800 取 0.42 档，
+     *        真实噪点水平却是 3200 档的 0.55），高感降噪强度与真实噪点错位。
+     *        相机路径传 CapturePlan.iso（实际写入值）；相册/系统相机路径无传感器
+     *        写入概念，传 null 回落预设标称 ISO
      * @return 处理后的新 Bitmap；尺寸过小（<3px）无法做邻域运算时返回 src 本身
      */
     fun process(
@@ -69,7 +75,8 @@ object PopImageProcessor {
         maxMemoryBytes: Long,
         xdr: Boolean = false,
         sharpeningScale: Float = 1f,
-        applyExposureEv: Boolean = true
+        applyExposureEv: Boolean = true,
+        actualIso: Int? = null
     ): Bitmap {
         val w = src.width
         val h = src.height
@@ -78,7 +85,9 @@ object PopImageProcessor {
         val matrix = PresetColorTransform.buildColorMatrix(preset, applyExposureEv)
         val sharpen = PresetColorTransform.sharpnessAmount(preset) * sharpeningScale
         val vignette = PresetColorTransform.vignetteStrength(preset)
-        val iso = PresetCapturePlan.parseIso(preset.iso) ?: 0
+        // 【POP 修复】降噪分档 ISO 归属：优先传感器实际写入值（钳制后），
+        // 无传感器写入（相册/系统相机路径）回落预设标称值
+        val iso = actualIso ?: PresetCapturePlan.parseIso(preset.iso) ?: 0
 
         // 【v1.5.8 OPPO 级画质档】确有可见效果（或 XDR 开启）时启用画质档：
         // 纹理保护降噪 v2 / Vibrance + 场景微色彩 / Filmic 影调 / 多频段锐化。
@@ -113,7 +122,7 @@ object PopImageProcessor {
         val chromaBoost = if (quality > 0f) PresetPixelEffects.VIBRANCE_BASE * (1f - grayAmount) else 0f
 
         return try {
-            renderBands(work, matrix, sharpen, denoise, vignette, xdr, quality, scene, chromaBoost)
+            renderBands(work, maxMemoryBytes, matrix, sharpen, denoise, vignette, xdr, quality, scene, chromaBoost)
         } catch (e: OutOfMemoryError) {
             // 极端设备兜底（厂商 ROM 堆压缩 / Skia 解码缓冲超预估）：缩到 2048
             // 长边重渲染——宁小不崩，保证成片可保存；work 仍有效（只读）
@@ -124,16 +133,86 @@ object PopImageProcessor {
             val sh = (work.height * scale).toInt().coerceAtLeast(1)
             val smaller = Bitmap.createScaledBitmap(work, sw, sh, true)
             work.recycle()
-            renderBands(smaller, matrix, sharpen, denoise, vignette, xdr, quality, scene, chromaBoost)
+            renderBands(smaller, maxMemoryBytes, matrix, sharpen, denoise, vignette, xdr, quality, scene, chromaBoost)
+        }
+    }
+
+    // ── 【POP 修复】并行条带渲染 ──────────────────────────────────────
+    // v1.5.8 及以前所有条带在单线程串行处理，12MP 成片（约 60 条带 × 全效果
+    // 逐像素邻域运算）在多核设备上只用到 1 个核心，成片等待 2~6s。条带之间
+    // 数据完全独立（重叠行只读、中心行区间互不重叠），天然可并行。
+    //
+    // 内存约束与串行版逐位一致：单条带瞬态 ≈ 5 个 w×bandRows 整型数组
+    // （band/out/lum/blur/blur6），worker 数按"瞬态预算 / 单带字节"钳制，
+    // 小堆设备自动退回串行（= 旧行为），大堆设备（largeHeap ~512MB）用满
+    // 瞬态余量并行 2~4 带。输出与串行逐位一致（processBandInto 纯函数，
+    // 单测 `并行条带渲染与串行逐位一致` 锁定）。
+
+    /**
+     * 条带渲染并行度决策（纯 JVM 可测）。
+     *
+     * @param bandWidth 条带宽度（= 图宽）
+     * @param bandRows 单条带行数（含上下重叠行）
+     * @param cores 可用核心数（Runtime.availableProcessors()）
+     * @param maxMemoryBytes 堆上限；<=0 按 256MB 保守估计
+     * @return worker 数：min(核心数上限 4, 瞬态预算/单带字节)，小堆/单核 = 1（串行）
+     */
+    internal fun bandWorkerCount(bandWidth: Int, bandRows: Int, cores: Int, maxMemoryBytes: Long): Int {
+        if (cores <= 1 || bandWidth <= 0 || bandRows <= 0) return 1
+        val heap = if (maxMemoryBytes > 0) maxMemoryBytes else 256L * 1024 * 1024
+        // 单带瞬态：band/out/lum/blur/blur6 五个 ARGB 整型数组（+模糊 tmp≈1 数组量级，保守并入）
+        val perBandBytes = bandWidth.toLong() * bandRows * 4L * 6L
+        // 瞬态预算与内存守卫同源：下限 24MB（守卫减项，串行单带即此量级），
+        // 大堆按堆 1/8 放宽（512MB → 64MB → 4032 宽单带 ~19MB 可容 3 worker）
+        val transientBudget = maxOf(24L * 1024 * 1024, heap / 8)
+        val byMemory = (transientBudget / perBandBytes).toInt().coerceAtLeast(1)
+        return minOf(4, cores, byMemory)
+    }
+
+    /** 条带范围切分（与串行版完全同界：每带 BAND_ROWS 中心行，末带取余） */
+    internal fun bandRanges(height: Int): List<IntRange> {
+        val ranges = mutableListOf<IntRange>()
+        var y = 0
+        while (y < height) {
+            val y1 = minOf(height, y + BAND_ROWS)
+            ranges += y until y1
+            y = y1
+        }
+        return ranges
+    }
+
+    /**
+     * 按并行度执行条带任务。workers <= 1 时串行（与旧实现一致）；
+     * > 1 时固定线程池并发执行、按提交顺序收齐。任务异常（含 OOM）经
+     * ExecutionException 解包后原样上抛——保持 process() 既有 OOM 兜底可捕获。
+     * 纯 JVM 可测：`并行条带渲染与串行逐位一致` 锁定输出一致性与多线程真实并行。
+     */
+    internal fun <T> runBands(ranges: List<IntRange>, workers: Int, task: (IntRange) -> T): List<T> {
+        if (ranges.isEmpty()) return emptyList()
+        if (workers <= 1) return ranges.map(task)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(workers) { r ->
+            Thread(r, "pop-band").apply { isDaemon = true }
+        }
+        try {
+            // 显式 Callable：规避 submit(Runnable) 重载歧义，保证 Future<T> 泛型完整
+            val futures = ranges.map { range -> pool.submit(java.util.concurrent.Callable { task(range) }) }
+            return try {
+                futures.map { it.get() }
+            } catch (e: java.util.concurrent.ExecutionException) {
+                throw (e.cause ?: e)
+            }
+        } finally {
+            pool.shutdown()
         }
     }
 
     /**
-     * 条带渲染：分配输出位图并按带全效果处理。
+     * 条带渲染：分配输出位图并按带全效果处理（内存允许时多核并行）。
      * OOM 时回收半成品输出再上抛（供 [process] 的 2048 兜底或调用方处理）。
      */
     private fun renderBands(
         work: Bitmap,
+        maxMemoryBytes: Long,
         matrix: FloatArray,
         sharpen: Float,
         denoise: Float,
@@ -145,17 +224,19 @@ object PopImageProcessor {
     ): Bitmap {
         val out = Bitmap.createBitmap(work.width, work.height, Bitmap.Config.ARGB_8888)
         try {
-            var y = 0
-            while (y < work.height) {
-                val y1 = minOf(work.height, y + BAND_ROWS)
+            val ranges = bandRanges(work.height)
+            // 单带行数含上下重叠（r6 结构频段重叠 4 行，与 processBitmapBand 内部口径一致）
+            val overlap = maxOf(PresetPixelEffects.DEFAULT_RADIUS, if (quality > 0.01f) PresetPixelEffects.STRUCTURE_BOX_RADIUS else 0)
+            val bandRows = minOf(work.height, BAND_ROWS + 2 * overlap)
+            val workers = bandWorkerCount(work.width, bandRows, Runtime.getRuntime().availableProcessors(), maxMemoryBytes)
+            runBands(ranges, workers) { range ->
                 PresetPixelEffects.processBitmapBand(
-                    work, out, y, y1, matrix, sharpen, denoise, vignette,
+                    work, out, range.first, range.last + 1, matrix, sharpen, denoise, vignette,
                     xdr = if (xdr) 1f else 0f,
                     quality = quality,
                     scene = scene,
                     chromaBoost = chromaBoost
                 )
-                y = y1
             }
         } catch (e: OutOfMemoryError) {
             out.recycle()

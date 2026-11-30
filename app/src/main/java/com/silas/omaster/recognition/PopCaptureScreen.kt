@@ -352,13 +352,17 @@ fun PopCaptureScreen(
      *        【v1.5.6 P1 修复】相机路径传 [applyPostExposureEv]（与取景矩阵同源，
      *        传感器 AE 已写入 EV 时不得重复施加）；系统相机/相册路径无传感器写入，
      *        传 true（默认值，沿用拍后施加）
+     * @param actualIso 传感器实际写入的 ISO（设备钳制后）：相机路径传 [CapturePlan.iso]，
+     *        【POP 修复】拍后降噪分档按真实写入值而非预设标称值，高感降噪与真实
+     *        噪点水平对齐；系统相机/相册路径传 null（回落预设标称值）
      */
     fun stylePhoto(
         raw: Bitmap,
         preset: MasterPreset,
         jpegBytes: ByteArray? = null,
         xdr: Boolean,
-        applyExposureEv: Boolean = true
+        applyExposureEv: Boolean = true,
+        actualIso: Int? = null
     ) {
         scope.launch {
             // Pro XDR 开启时视为"确有可见效果"：无参数预设也走套色管线（否则直通原图）
@@ -373,7 +377,8 @@ fun PopCaptureScreen(
                         // 【v1.5.6 Reno15/16/17 机型适配】ColorOS 出片自带 HAL 锐化，
                         // Reno 档 App 侧降权防双重锐化光晕（识别失败 → 1.0 逐位一致）
                         sharpeningScale = RenoDeviceProfile.sharpeningMultiplier(deviceFamily),
-                        applyExposureEv = applyExposureEv
+                        applyExposureEv = applyExposureEv,
+                        actualIso = actualIso
                     )
                 }
             } else {
@@ -426,11 +431,13 @@ fun PopCaptureScreen(
                         return
                     }
                     // 【v1.5.6 P1 修复】相机成片传 EV 归属判定：传感器 AE 已写入时
-                    // 拍后矩阵不重复施加，与取景预览逐位一致
+                    // 拍后矩阵不重复施加，与取景预览逐位一致。
+                    // 【POP 修复】拍后降噪分档传实际写入 ISO（设备钳制后），与真实噪点对齐
                     stylePhoto(
                         bmp, preset, jpegBytes,
                         xdr = xdrAtCapture,
-                        applyExposureEv = applyPostExposureEv
+                        applyExposureEv = applyPostExposureEv,
+                        actualIso = plan.iso
                     )
                 }
 

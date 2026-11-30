@@ -332,4 +332,82 @@ class ImagePipelineCorrectnessTest {
         assertFalse("输出应有效", out.isRecycled)
         out.recycle()
     }
+
+    // ---------- 【POP 修复】F1：拍后降噪按实际写入 ISO 分档 ----------
+
+    /** 固定种子噪声图的平坦区方差（越大 = 降噪越弱） */
+    private fun flatVarWithIso(presetIso: String, actualIso: Int?): Double {
+        val w = 24; val h = 24
+        val rnd = Random(42)
+        val src = bitmapFrom(w, h) { _, _ ->
+            val n = 128 + rnd.nextInt(13) - 6
+            (0xFF shl 24) or (n shl 16) or (n shl 8) or n
+        }
+        val out = PopImageProcessor.process(
+            src,
+            MasterPreset(name = "p", coverPath = "", sharpness = 1, iso = presetIso),
+            512L * 1024 * 1024,
+            actualIso = actualIso
+        )
+        val px = pxOf(out)
+        var sum = 0.0; var sq = 0.0
+        for (c in px) { val l = ((c shr 16) and 0xFF).toDouble(); sum += l; sq += l * l }
+        out.recycle(); src.recycle()
+        val mean = sum / px.size
+        return sq / px.size - mean * mean
+    }
+
+    @Test
+    fun `画质档_actualIso覆盖标称ISO降噪分档`() {
+        // 设备把预设 ISO 3200 钳制为实际写入 100（曝光守恒反向解 ISO 的真实场景）：
+        // 噪点水平对应 0.30 轻档而非 0.68 重档——按标称值降噪会过度平滑真实低感画面
+        val lightActual = flatVarWithIso("ISO 3200", 100)
+        val heavyActual = flatVarWithIso("ISO 3200", 3200)
+        assertTrue("实际 ISO 100 应轻降噪：light=$lightActual heavy=$heavyActual", lightActual > heavyActual * 1.1)
+        // 反向：预设标称 100 但实际写入 3200（负补偿钳制）→ 应重降噪
+        val nominalLight = flatVarWithIso("ISO 100", null)
+        val actualHeavy = flatVarWithIso("ISO 100", 3200)
+        assertTrue("实际 ISO 3200 应重降噪：nominal=$nominalLight actual=$actualHeavy", actualHeavy < nominalLight * 0.9)
+    }
+
+    @Test
+    fun `画质档_actualIso缺省回落预设标称ISO`() {
+        // 相册/系统相机路径无传感器写入（actualIso=null）→ 行为与既有契约一致
+        val nominal = flatVarWithIso("ISO 3200", null)
+        val explicit = flatVarWithIso("ISO 3200", 3200)
+        assertEquals("缺省应与标称 ISO 逐位一致", nominal, explicit, 1e-9)
+    }
+
+    // ---------- 【POP 修复】F3：并行条带渲染 ----------
+
+    @Test
+    fun `画质档_并行process与串行条带逐位一致`() {
+        // process() 现按 bandWorkerCount 并行渲染；串行参考为同参数逐带调用。
+        // 条带数据独立（重叠行只读、中心行互不重叠），并行必须逐位复现串行结果
+        val w = 64; val h = 220   // 220 > 192：至少 2 条带，覆盖跨带边界
+        val rnd = Random(11)
+        val src = bitmapFrom(w, h) { x, y ->
+            val n = rnd.nextInt(61) - 30
+            val base = 90 + (x * 3) / w * 40 + if (y >= 192) 30 else 0
+            (0xFF shl 24) or ((base + n) shl 16) or ((base + n / 2) shl 8) or (base + n / 3)
+        }
+        val preset = MasterPreset(
+            name = "胶片", coverPath = "", filter = "胶片",
+            saturation = 20, sharpness = 15, iso = "ISO 800"
+        )
+        val out = PopImageProcessor.process(src, preset, 512L * 1024 * 1024)
+        // 串行参考：同参数逐带调用（单带覆盖整图），与 process() 内部条带切分同口径
+        val dst = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        PresetPixelEffects.processBitmapBand(
+            src, dst, 0, h, PresetColorTransform.buildColorMatrix(preset, true),
+            PresetColorTransform.sharpnessAmount(preset),
+            0.55f, // ISO 800 → 画质档分档 0.55
+            0f,
+            xdr = 0f, quality = 1f,
+            scene = PresetPixelEffects.analyzeSceneStats(src),
+            chromaBoost = PresetPixelEffects.VIBRANCE_BASE
+        )
+        assertEquals("并行输出应与串行逐位一致", pxOf(dst).toList(), pxOf(out).toList())
+        dst.recycle(); out.recycle(); src.recycle()
+    }
 }

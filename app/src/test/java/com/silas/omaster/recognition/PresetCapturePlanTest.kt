@@ -303,6 +303,23 @@ class PresetCapturePlanTest {
     }
 
     @Test
+    fun `裸整数快门大于等于100按1N分数档解析`() {
+        // 【POP 修复】OCR/截图/订阅源普遍把 "1/125" 写成裸 "125"（快门档位惯例即 1/N s）；
+        // 旧实现按秒解析 → 125 秒灾难级曝光（偏差 15000+ 倍，成片必糊）。≥100 的裸整数
+        // 按 1/N s 解析；<100 保持按秒（"2"=2s、"30"=30s 长曝光意图，既有契约不变）；
+        // 非整数（"150.5"）保持按秒语义
+        assertEquals(8_000_000L, PresetCapturePlan.parseShutterNs("125"))       // 1/125s
+        assertEquals(500_000L, PresetCapturePlan.parseShutterNs("2000"))        // 1/2000s
+        assertEquals(8_333_333L, PresetCapturePlan.parseShutterNs("120"))       // 1/120s
+        assertEquals(250_000L, PresetCapturePlan.parseShutterNs("4000"))        // 1/4000s
+        assertEquals(4_000_000L, PresetCapturePlan.parseShutterNs("250s"))      // "250s" 去后缀后同口径
+        // 既有契约不变
+        assertEquals(2_000_000_000L, PresetCapturePlan.parseShutterNs("2"))     // 2s 长曝光
+        assertEquals(30_000_000_000L, PresetCapturePlan.parseShutterNs("30"))   // 30s 长曝光
+        assertEquals(150_500_000_000L, PresetCapturePlan.parseShutterNs("150.5")) // 非整数按秒
+    }
+
+    @Test
     fun `快门带不等号前缀仍按分数解析`() {
         // 【v1.8.3 审计】内置"清新人文"真实写法 "<1/100"（下限语义）→ 1/100s
         assertEquals(10_000_000L, PresetCapturePlan.parseShutterNs("<1/100"))

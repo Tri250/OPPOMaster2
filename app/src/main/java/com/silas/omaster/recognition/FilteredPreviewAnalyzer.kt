@@ -29,6 +29,10 @@ import androidx.camera.core.ImageProxy
  * - 方向：ImageProxy.toBitmap() 返回的是**传感器方向**像素（CameraX 不自动旋转，
  *   见官方 orientation-rotation 文档与 ImageUtil.createBitmapFromImageProxy 实现），
  *   必须按 [androidx.camera.core.ImageInfo.rotationDegrees] 自行转正，否则竖屏取景横躺 90°。
+ *   【POP 修复】转正由"每帧 createBitmap 旋转新图"改为**绘制矩阵直绘进双缓冲**
+ *   ——旧行为每秒约 30 次分配 1280x720 位图（~3.5MB/次，>100MB/s 瞬时 GC 压力，
+ *   中低端机取景掉帧），现在每帧零额外分配（90/270 度交换缓冲宽高，Matrix 旋转 +
+ *   isFilterBitmap 双线性与 createBitmap(filter=true) 质量逐位同源）。
  *
  * 线程模型：分析器运行在单线程 Executor，通过 [enabled] 控制启停
  * （成片展示时暂停分析，重新取景自动恢复）。
@@ -52,6 +56,8 @@ class FilteredPreviewAnalyzer(
 
     private val colorPaint = Paint().apply {
         colorFilter = ColorMatrixColorFilter(ColorMatrix(colorMatrix))
+        // 旋转直绘保持与原 createBitmap(filter=true) 同等的双线性采样质量
+        isFilterBitmap = true
     }
     private val vignettePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val canvas = Canvas()
@@ -102,10 +108,12 @@ class FilteredPreviewAnalyzer(
             image.close()
             return
         }
-        // toBitmap() 只转像素格式、不应用旋转，方向需按 rotationDegrees 自行转正（v1.8.0 修复）
+        // toBitmap() 只转像素格式、不应用旋转（v1.8.0 起）；
+        // 【POP 修复】不再每帧 createBitmap 转正——旋转并入下方矩阵直绘，
+        // 每帧仅保留 toBitmap 一次必要分配（传感器帧解码，不可避免）
         val rotation = runCatching { image.imageInfo.rotationDegrees }.getOrDefault(0)
         val src = try {
-            rotateToUpright(image.toBitmap(), rotation)
+            image.toBitmap()
         } catch (e: Exception) {
             null
         } finally {
@@ -113,8 +121,12 @@ class FilteredPreviewAnalyzer(
         } ?: return
         lastEmit = now
 
+        // 90/270 度转正后宽高互换：双缓冲按转正后尺寸复用
+        val swap = rotation == 90 || rotation == 270
+        val outW = if (swap) src.height else src.width
+        val outH = if (swap) src.width else src.height
         flip = !flip
-        val out = obtainBuffer(flip, src.width, src.height) ?: run {
+        val out = obtainBuffer(flip, outW, outH) ?: run {
             src.recycle()
             return
         }
@@ -123,7 +135,19 @@ class FilteredPreviewAnalyzer(
         // 丢失无害，吞异常不崩溃；image.close 已在上方 finally 保证
         runCatching {
             canvas.setBitmap(out)
-            canvas.drawBitmap(src, 0f, 0f, colorPaint)
+            if (rotation == 0) {
+                canvas.drawBitmap(src, 0f, 0f, colorPaint)
+            } else {
+                // 旋转 + 平移直绘进双缓冲：几何与 createBitmap(src, matrix) 完全一致
+                // （postRotate 为顺时针，与 rotationDegrees"顺时针转正"语义同源）
+                val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                when (rotation) {
+                    90 -> m.postTranslate(src.height.toFloat(), 0f)
+                    270 -> m.postTranslate(0f, src.width.toFloat())
+                    180 -> m.postTranslate(src.width.toFloat(), src.height.toFloat())
+                }
+                canvas.drawBitmap(src, m, colorPaint)
+            }
             // 合成影调（XDR 全局 + Filmic）先于暗角施加，与拍后条带管线顺序一致
             // （①矩阵 → ⑤XDR → ⑥Filmic → ⑧暗角）
             if (doTone) applyTone(out)
@@ -131,7 +155,7 @@ class FilteredPreviewAnalyzer(
             canvas.setBitmap(null)
             src.recycle()
             onFrame(out)
-        }
+        }.onFailure { src.recycle() } // 异常路径兜底回收（成功路径已在块内回收，recycle 幂等）
     }
 
     /**
@@ -224,8 +248,9 @@ class FilteredPreviewAnalyzer(
 /**
  * 按 rotationDegrees（顺时针转正角度）把位图转为正立方向，成功旋转后回收原图。
  *
- * CameraX 的 ImageProxy.toBitmap()（YUV/JPEG 皆然）只转换像素格式、不应用旋转，
- * 取景帧与相机成片都必须经此转正（v1.8.0，修复 POP 取景方向错误）。
+ * CameraX 的 ImageProxy.toBitmap()（YUV/JPEG 皆然）只转换像素格式、不应用旋转。
+ * 【POP 修复】取景预览帧已改为矩阵直绘零分配转正（见 analyze()），
+ * 本函数保留供**相机成片路径**（PopCaptureScreen 拍后处理，每次拍摄一次分配，无 GC 压力）。
  */
 internal fun rotateToUpright(src: Bitmap, degrees: Int): Bitmap {
     if (degrees == 0) return src

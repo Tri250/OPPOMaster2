@@ -297,7 +297,11 @@ object PresetCapturePlan {
      * "1/125" / "1/125s" / "2s" / "0.5" / "125" → 纳秒。
      * 约定：带斜杠按分数快门（分子/分母，"3/4"=0.75s——【v1.5.6 审计修复】
      * 此前忽略分子把 "3/4" 错解析成 1/4s，曝光量偏差 3 倍）；纯小数按秒；
-     * 纯整数优先按秒（如 "2" 表示 2 秒长曝光）。
+     * 裸整数 <100 按秒（如 "2" 表示 2 秒长曝光，既有契约）；
+     * 【POP 修复】裸整数 ≥100 按 1/N s 解析——OCR/截图/订阅源普遍把 "1/125"
+     * 写成 "125"（快门档位惯例即 1/N s），按秒解析会得到 125 秒的灾难级曝光
+     * （偏差 15000+ 倍，只能靠设备钳制兜底成 30s 长曝糊片）；≥100 秒的真长曝光
+     * 现实写法必带单位（"120s"/"2 分钟"），裸 "120" 只会来自 1/120s 档位写法。
      */
     fun parseShutterNs(value: String?): Long? {
         val v = value?.trim()?.replace(Regex("s$", RegexOption.IGNORE_CASE), "")
@@ -315,6 +319,11 @@ object PresetCapturePlan {
         }
         val seconds = v.toDoubleOrNull() ?: return null
         if (seconds <= 0.0) return null
+        // 裸整数 ≥100：按 1/N s 分数档位解析（"125"→1/125s、"2000"→1/2000s），
+        // 非整数（"150.5"）或 <100 保持按秒语义不变
+        if (seconds >= 100.0 && seconds == kotlin.math.floor(seconds)) {
+            return (1_000_000_000.0 / seconds).toLong().takeIf { it > 0 }
+        }
         return (seconds * 1_000_000_000).toLong()
     }
 
