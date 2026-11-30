@@ -1168,7 +1168,8 @@ private fun RecommendCard() {
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "推荐",
+                    // 【v1.5.9 修复】徽标文案此前硬编码中文，资源化三语
+                    text = stringResource(R.string.about_recommend_label),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.Bold

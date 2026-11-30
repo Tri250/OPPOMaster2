@@ -647,7 +647,8 @@ private fun FindX10ImagingTipsCard(modifier: Modifier = Modifier) {
                     )
                 }
                 Text(
-                    text = if (expanded) "收起" else "展开",
+                    // 【v1.5.9 修复】展开/收起文案此前硬编码中文（en/ja 用户看中文），资源化三语
+                    text = stringResource(if (expanded) R.string.discover_collapse else R.string.discover_expand),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )

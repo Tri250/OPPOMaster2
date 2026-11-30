@@ -1156,4 +1156,9 @@
     <string name="style_soft">柔光</string>
     <string name="style_original">原图</string>
 
+
+    <!-- 【v1.5.9 修复】硬编码文案资源化 -->
+    <string name="about_recommend_label">推荐</string>
+    <string name="discover_collapse">收起</string>
+    <string name="discover_expand">展开</string>
 </resources>

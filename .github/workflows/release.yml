@@ -43,6 +43,14 @@ on:
         default: false
         type: boolean
 
+# 【v1.5.9 自检修复】并发防护：合并 main 与打 tag 通常连续推送，会触发两次工作流
+# （分支构建 + tag 发布）。无并发组时两次运行并行抢 runner、Gradle 缓存互相踩踏；
+# 按 ref 分组串行（不取消），同 ref 重推时排队执行，避免资源竞争与结果混淆。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+
 jobs:
   quality:
     runs-on: ubuntu-latest

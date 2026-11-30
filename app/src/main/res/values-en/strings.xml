@@ -1139,4 +1139,9 @@
     <string name="downloading">Downloading</string>
     <string name="dialog_title_select_floating_mode">Select floating window mode</string>
     <string name="language_dialog_title">Select language</string>
+
+    <!-- 【v1.5.9 修复】硬编码文案资源化 -->
+    <string name="about_recommend_label">Featured</string>
+    <string name="discover_collapse">Collapse</string>
+    <string name="discover_expand">Expand</string>
 </resources>
