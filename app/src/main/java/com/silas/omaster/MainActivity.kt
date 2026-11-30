@@ -108,7 +108,9 @@ import kotlinx.coroutines.delay
 
 val LocalActivity = compositionLocalOf<Activity> { error("No Activity provided") }
 
-private const val SURVEY_URL = "https://www.wjx.cn/vm/your_survey_id.aspx"
+// 【v1.5.10 修复】用户投稿入口此前为占位链接（wjx.cn/vm/your_survey_id.aspx，点击打开无效页），
+// 按发布决策改跳 GitHub Issues——真实可达，用户可直接提交滤镜参数、样片与建议。
+private const val SURVEY_URL = "https://github.com/Tri250/OPPOMaster2/issues"
 
 // 【v1.6.12】ColorOS 17 水生动效：低刚度弹簧曲线，回弹细腻不夸张（对齐系统转场手感）
 private val fluidSlideSpec = spring<IntOffset>(dampingRatio = 0.92f, stiffness = 380f)
